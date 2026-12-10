@@ -1,29 +1,21 @@
-
 import makeWASocket, {
   Browsers,
   DisconnectReason,
   makeCacheableSignalKeyStore,
   fetchLatestWaWebVersion,
-  type WASocket
+  type WASocket,
 } from "@whiskeysockets/baileys";
 
 import pino from "pino";
 import { stat } from "node:fs/promises";
 
-import {
-  safeSendMessage,
-  safeSendText
-} from "./safety";
+import { safeSendMessage, safeSendText } from "./safety";
 
 import {
   createAuthState,
   clearStoredAuthState,
-  flushAuthWrites
+  flushAuthWrites,
 } from "./auth-store";
-
-// --------------------------------------------------
-// TYPES
-// --------------------------------------------------
 
 type ConnectionState =
   | "idle"
@@ -33,9 +25,7 @@ type ConnectionState =
   | "closed"
   | "logged_out";
 
-// --------------------------------------------------
-// STATE
-// --------------------------------------------------
+export type ChatSyncSink = (items: unknown[]) => void;
 
 let currentSocket: WASocket | null = null;
 let connectionState: ConnectionState = "idle";
@@ -49,17 +39,15 @@ let socketGeneration = 0;
 let authCleanupPromise: Promise<void> | null = null;
 let linkAttemptActive = false;
 let confirmationSent = false;
+let chatSyncSink: ChatSyncSink | null = null;
+
 const pendingCredentialWrites = new Set<Promise<void>>();
 
-const PAIRING_READY_TIMEOUT = 60000;
-const PAIRING_SETTLE_DELAY = 3000;
-
-// --------------------------------------------------
-// HELPERS
-// --------------------------------------------------
+const PAIRING_READY_TIMEOUT = 60_000;
+const PAIRING_SETTLE_DELAY = 3_000;
 
 function delay(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function getConnectionState(): ConnectionState {
@@ -81,36 +69,20 @@ function getDisconnectDetails(error: unknown) {
   const err = error as {
     name?: string;
     message?: string;
-    output?: {
-      statusCode?: number;
-    };
+    output?: { statusCode?: number };
   } | null;
 
   return {
     name: err?.name || "UnknownError",
     message: err?.message || String(error),
-    statusCode: err?.output?.statusCode ?? null
+    statusCode: err?.output?.statusCode ?? null,
   };
 }
-
-// --------------------------------------------------
-// WHATSAPP DESTINATION HELPERS
-// --------------------------------------------------
 
 function getJidType(jid: string): string {
   return jid.split("@").pop() || "unknown";
 }
 
-// --------------------------------------------------
-// DOWNLOAD DESTINATION VALIDATION
-// --------------------------------------------------
-
-/**
- * Supports WhatsApp phone JIDs, group JIDs and LID JIDs.
- *
- * LID values are accepted as LID addresses.
- * They are not converted into phone-number JIDs.
- */
 function isValidDownloadJid(jid: string): boolean {
   const clean = jid.trim();
 
@@ -121,9 +93,33 @@ function isValidDownloadJid(jid: string): boolean {
   );
 }
 
-// --------------------------------------------------
-// STATUS
-// --------------------------------------------------
+/**
+ * Chat-sync hooks are active only during the dedicated sync workflow.
+ * The sink receives Baileys chat/history/contact event payloads.
+ */
+export function setChatSyncSink(sink: ChatSyncSink | null): void {
+  chatSyncSink = sink;
+}
+
+export function getChatSyncSocket(): WASocket | null {
+  if (!currentSocket || connectionState !== "open") {
+    return null;
+  }
+  return currentSocket;
+}
+
+function emitChatSyncRecords(items: unknown[]): void {
+  if (!chatSyncSink || !items.length) return;
+
+  try {
+    chatSyncSink(items);
+  } catch (error) {
+    console.warn(
+      "[ChatSync] Event sink failed:",
+      error instanceof Error ? error.message : "Unknown error",
+    );
+  }
+}
 
 export function getWhatsAppStatus() {
   const state = getConnectionState();
@@ -131,26 +127,17 @@ export function getWhatsAppStatus() {
   return {
     connected: isWhatsAppConnected(),
     state,
-
     account: isWhatsAppConnected()
       ? currentSocket?.user?.id || null
       : null,
-
     hasQr: Boolean(latestQr),
-
-    connecting:
-      state === "connecting" ||
-      state === "qr"
+    connecting: state === "connecting" || state === "qr",
   };
 }
 
 export function getLatestQr(): string | null {
   return latestQr;
 }
-
-// --------------------------------------------------
-// AUTH CLEANUP
-// --------------------------------------------------
 
 async function clearLoggedOutAuthFiles(): Promise<void> {
   if (authCleanupPromise) {
@@ -160,7 +147,9 @@ async function clearLoggedOutAuthFiles(): Promise<void> {
 
   authCleanupPromise = (async () => {
     await clearStoredAuthState();
-    console.log("[Connection] Logged-out encrypted Supabase auth data cleared.");
+    console.log(
+      "[Connection] Logged-out encrypted Supabase auth data cleared.",
+    );
   })();
 
   try {
@@ -170,20 +159,13 @@ async function clearLoggedOutAuthFiles(): Promise<void> {
   }
 }
 
-// --------------------------------------------------
-// RESET LOGGED OUT SESSION
-// --------------------------------------------------
-
 async function resetLoggedOutSession(): Promise<void> {
   stopped = true;
-
   clearReconnectTimer();
-
   socketGeneration++;
 
   currentSocket = null;
   latestQr = null;
-
   linkAttemptActive = false;
   confirmationSent = false;
 
@@ -191,15 +173,7 @@ async function resetLoggedOutSession(): Promise<void> {
 
   connectionState = "idle";
   stopped = false;
-
-  console.log(
-    "[Connection] Logged-out session reset."
-  );
 }
-
-// --------------------------------------------------
-// START WHATSAPP
-// --------------------------------------------------
 
 export async function startWhatsApp(): Promise<void> {
   const state = getConnectionState();
@@ -208,11 +182,7 @@ export async function startWhatsApp(): Promise<void> {
 
   if (
     currentSocket &&
-    (
-      state === "connecting" ||
-      state === "qr" ||
-      isWhatsAppConnected()
-    )
+    (state === "connecting" || state === "qr" || isWhatsAppConnected())
   ) {
     return;
   }
@@ -222,17 +192,16 @@ export async function startWhatsApp(): Promise<void> {
   }
 
   stopped = false;
-
   clearReconnectTimer();
-
   await connect();
 }
 
-/** Stop the ephemeral GitHub Actions socket without scheduling a reconnect. */
+/** Stop this ephemeral Actions socket without scheduling a reconnect. */
 export async function stopWhatsApp(): Promise<void> {
   stopped = true;
   clearReconnectTimer();
-  socketGeneration += 1;
+  socketGeneration++;
+
   const socket = currentSocket;
   currentSocket = null;
   latestQr = null;
@@ -242,25 +211,25 @@ export async function stopWhatsApp(): Promise<void> {
     try {
       socket.end(new Error("J.A.R.V.I.S. worker run finished."));
     } catch (error) {
-      console.warn("[Connection] Socket shutdown warning:", getDisconnectDetails(error));
+      console.warn(
+        "[Connection] Socket shutdown warning:",
+        getDisconnectDetails(error),
+      );
     }
   }
 
-  // Let final Baileys events enqueue their credential/key updates, then wait
-  // for both event-triggered credential saves and the shared Supabase queue.
+  // Allow final Baileys events to enqueue their auth writes.
   await delay(150);
+
   while (pendingCredentialWrites.size > 0) {
     await Promise.allSettled([...pendingCredentialWrites]);
   }
+
   await flushAuthWrites();
 }
 
-// --------------------------------------------------
-// WAIT FOR PAIRING SOCKET
-// --------------------------------------------------
-
 async function waitForPairingSocket(
-  timeoutMs = PAIRING_READY_TIMEOUT
+  timeoutMs = PAIRING_READY_TIMEOUT,
 ): Promise<WASocket> {
   const startedAt = Date.now();
 
@@ -268,72 +237,50 @@ async function waitForPairingSocket(
     const state = getConnectionState();
 
     if (stopped || state === "logged_out") {
-      throw new Error(
-        "WhatsApp session logged out."
-      );
+      throw new Error("WhatsApp session logged out.");
     }
 
     if (isWhatsAppConnected()) {
-      throw new Error(
-        "WhatsApp is already connected."
-      );
+      throw new Error("WhatsApp is already connected.");
     }
 
     if (state === "closed" && !connecting) {
-      throw new Error(
-        "WhatsApp connection closed."
-      );
+      throw new Error("WhatsApp connection closed.");
     }
 
-    const sock = currentSocket;
+    const socket = currentSocket;
 
-    if (
-      sock &&
-      (
-        state === "connecting" ||
-        state === "qr"
-      )
-    ) {
-      return sock;
+    if (socket && (state === "connecting" || state === "qr")) {
+      return socket;
     }
 
-    if (!sock && !connecting) {
+    if (!socket && !connecting) {
       await startWhatsApp();
     }
 
     await delay(250);
   }
 
-  throw new Error(
-    "WhatsApp pairing initialization timed out."
-  );
+  throw new Error("WhatsApp pairing initialization timed out.");
 }
 
-// --------------------------------------------------
-// REQUEST PAIRING CODE
-// --------------------------------------------------
-
 export async function requestWhatsAppPairingCode(
-  phoneNumber: string
+  phoneNumber: string,
 ): Promise<string> {
   const cleanNumber = phoneNumber.replace(/\D/g, "");
 
   if (!/^\d{8,15}$/.test(cleanNumber)) {
     throw new Error(
-      "Enter a valid phone number with country code."
+      "Enter a valid phone number with country code.",
     );
   }
 
   if (pairingRequestInProgress) {
-    throw new Error(
-      "A pairing request is already processing."
-    );
+    throw new Error("A pairing request is already processing.");
   }
 
   if (isWhatsAppConnected()) {
-    throw new Error(
-      "WhatsApp is already connected."
-    );
+    throw new Error("WhatsApp is already connected.");
   }
 
   pairingRequestInProgress = true;
@@ -354,49 +301,35 @@ export async function requestWhatsAppPairingCode(
 
     const state = getConnectionState();
 
-    if (
-      !currentSocket ||
-      state === "closed" ||
-      state === "idle"
-    ) {
+    if (!currentSocket || state === "closed" || state === "idle") {
       await startWhatsApp();
     }
 
-    const sock = await waitForPairingSocket();
+    const socket = await waitForPairingSocket();
 
     await delay(PAIRING_SETTLE_DELAY);
 
     if (
-      currentSocket !== sock ||
+      currentSocket !== socket ||
       stopped ||
       getConnectionState() === "closed" ||
       getConnectionState() === "logged_out"
     ) {
       throw new Error(
-        "WhatsApp connection changed before pairing."
+        "WhatsApp connection changed before pairing.",
       );
     }
 
     if (isWhatsAppConnected()) {
-      throw new Error(
-        "WhatsApp is already connected."
-      );
+      throw new Error("WhatsApp is already connected.");
     }
 
-    console.log(
-      "[Connection] Requesting pairing code."
-    );
+    console.log("[Connection] Requesting pairing code.");
 
-    const code = await sock.requestPairingCode(
-      cleanNumber
-    );
-
+    const code = await socket.requestPairingCode(cleanNumber);
     latestQr = null;
 
-    console.log(
-      "[Connection] Pairing code generated."
-    );
-
+    console.log("[Connection] Pairing code generated.");
     return code;
   } catch (error) {
     if (!isWhatsAppConnected()) {
@@ -405,7 +338,7 @@ export async function requestWhatsAppPairingCode(
 
     console.error(
       "[Connection] Pairing failed:",
-      getDisconnectDetails(error)
+      getDisconnectDetails(error),
     );
 
     throw error;
@@ -413,10 +346,6 @@ export async function requestWhatsAppPairingCode(
     pairingRequestInProgress = false;
   }
 }
-
-// --------------------------------------------------
-// RECONNECT
-// --------------------------------------------------
 
 function scheduleReconnect(): void {
   if (
@@ -430,7 +359,7 @@ function scheduleReconnect(): void {
   const waitTime = reconnectDelay;
 
   console.log(
-    `[Connection] Reconnecting in ${Math.round(waitTime / 1000)} seconds.`
+    `[Connection] Reconnecting in ${Math.round(waitTime / 1000)} seconds.`,
   );
 
   reconnectTimer = setTimeout(async () => {
@@ -450,22 +379,14 @@ function scheduleReconnect(): void {
     } catch (error) {
       console.error(
         "[Connection] Reconnect failed:",
-        getDisconnectDetails(error)
+        getDisconnectDetails(error),
       );
-
       scheduleReconnect();
     }
   }, waitTime);
 
-  reconnectDelay = Math.min(
-    reconnectDelay * 2,
-    60000
-  );
+  reconnectDelay = Math.min(reconnectDelay * 2, 60_000);
 }
-
-// --------------------------------------------------
-// CONNECT
-// --------------------------------------------------
 
 async function connect(): Promise<void> {
   if (connecting || stopped) return;
@@ -476,269 +397,236 @@ async function connect(): Promise<void> {
   const generation = ++socketGeneration;
 
   try {
-    const {
-      state,
-      saveCreds
-    } = await createAuthState();
+    const { state, saveCreds } = await createAuthState();
 
-    console.log(
-      "[Connection] Auth state loaded."
-    );
+    console.log("[Connection] Auth state loaded.");
+    console.log("[Connection] Fetching WhatsApp Web version...");
 
-    console.log(
-      "[Connection] Fetching WhatsApp Web version..."
-    );
-
-    const versionResult =
-      await fetchLatestWaWebVersion({
-        timeout: 15000
-      });
+    const versionResult = await fetchLatestWaWebVersion({
+      timeout: 15_000,
+    });
 
     if (!versionResult.isLatest) {
       console.warn(
-        "[Connection] Latest version unavailable. Using returned version."
+        "[Connection] Latest version unavailable. Using returned version.",
       );
     }
 
     const version = versionResult.version;
 
     console.log(
-      `[Connection] WhatsApp Web version: ${version.join(".")}`
+      `[Connection] WhatsApp Web version: ${version.join(".")}`,
     );
 
-    if (
-      stopped ||
-      generation !== socketGeneration
-    ) {
-      return;
-    }
+    if (stopped || generation !== socketGeneration) return;
 
-    const logger = pino({
-      level: "silent"
-    });
+    const logger = pino({ level: "silent" });
 
     const auth = {
       creds: state.creds,
-
-      keys: makeCacheableSignalKeyStore(
-        state.keys,
-        logger
-      )
+      keys: makeCacheableSignalKeyStore(state.keys, logger),
     };
 
-    const sock = makeWASocket({
+    const socket = makeWASocket({
       version,
       auth,
       logger,
-
       printQRInTerminal: false,
-
       browser: Browsers.windows("Chrome"),
-
       markOnlineOnConnect: false,
-
-      keepAliveIntervalMs: 30000,
-
-      connectTimeoutMs: 60000,
-
-      defaultQueryTimeoutMs: 60000
+      keepAliveIntervalMs: 30_000,
+      connectTimeoutMs: 60_000,
+      defaultQueryTimeoutMs: 60_000,
     });
 
-    currentSocket = sock;
-
+    currentSocket = socket;
     connectionState = "connecting";
     latestQr = null;
 
-    // ----------------------------------------------
-    // SAVE CREDENTIALS
-    // ----------------------------------------------
+    // Persist credential updates through the encrypted auth store.
+    socket.ev.on("creds.update", () => {
+      const write = saveCreds();
+      pendingCredentialWrites.add(write);
 
-    sock.ev.on(
-      "creds.update",
-      () => {
-        const write = saveCreds();
-        pendingCredentialWrites.add(write);
-        void write.catch(error => {
+      void write
+        .catch((error) => {
           console.error(
             "[Connection] Credential persistence failed:",
-            getDisconnectDetails(error)
+            getDisconnectDetails(error),
           );
-        }).finally(() => {
+        })
+        .finally(() => {
           pendingCredentialWrites.delete(write);
         });
-      }
-    );
+    });
+
+    // ----------------------------------------------
+    // WHATSAPP CHAT DIRECTORY EVENTS
+    // ----------------------------------------------
+
+    socket.ev.on("messaging-history.set", ({ chats, contacts }) => {
+      emitChatSyncRecords([
+        ...(chats || []),
+        ...(contacts || []),
+      ]);
+    });
+
+    socket.ev.on("chats.upsert", (chats) => {
+      emitChatSyncRecords(chats);
+    });
+
+    socket.ev.on("chats.update", (chats) => {
+      emitChatSyncRecords(chats);
+    });
+
+    socket.ev.on("contacts.upsert", (contacts) => {
+      emitChatSyncRecords(contacts);
+    });
+
+    socket.ev.on("contacts.update", (contacts) => {
+      emitChatSyncRecords(contacts);
+    });
 
     // ----------------------------------------------
     // CONNECTION EVENTS
     // ----------------------------------------------
 
-    sock.ev.on(
-      "connection.update",
-      update => {
+    socket.ev.on("connection.update", (update) => {
+      if (
+        currentSocket !== socket ||
+        generation !== socketGeneration
+      ) {
+        return;
+      }
+
+      const { connection, lastDisconnect, qr } = update;
+
+      if (connection === "connecting") {
+        connectionState = "connecting";
+        console.log("[Connection] WhatsApp connecting...");
+      }
+
+      if (qr) {
+        if (!linkAttemptActive) {
+          confirmationSent = false;
+        }
+
+        linkAttemptActive = true;
+        latestQr = qr;
+
+        if (!isWhatsAppConnected()) {
+          connectionState = "qr";
+        }
+
+        console.log("[Connection] QR event received.");
+      }
+
+      if (connection === "open") {
+        connectionState = "open";
+        latestQr = null;
+        reconnectDelay = 2_000;
+        stopped = false;
+        clearReconnectTimer();
+
+        console.log(
+          "[Connection] WhatsApp connected successfully.",
+        );
+
         if (
-          currentSocket !== sock ||
-          generation !== socketGeneration
+          linkAttemptActive &&
+          !confirmationSent &&
+          socket.user?.id
         ) {
+          const ownJid = socket.user.id;
+
+          confirmationSent = true;
+          linkAttemptActive = false;
+
+          void safeSendText(
+            socket,
+            ownJid,
+            "J.A.R.V.I.S. WhatsApp linked successfully.",
+          ).catch((error) => {
+            console.error(
+              "[Connection] Confirmation message failed:",
+              getDisconnectDetails(error),
+            );
+          });
+        }
+      }
+
+      if (connection === "close") {
+        const details = getDisconnectDetails(
+          lastDisconnect?.error,
+        );
+
+        const statusCode = details.statusCode;
+
+        latestQr = null;
+
+        if (currentSocket === socket) {
+          currentSocket = null;
+        }
+
+        console.error(
+          "[Connection] Disconnect details:",
+          details,
+        );
+
+        if (statusCode === DisconnectReason.loggedOut) {
+          connectionState = "logged_out";
+          stopped = true;
+          linkAttemptActive = false;
+          confirmationSent = false;
+
+          clearReconnectTimer();
+          socketGeneration++;
+
+          console.error("[Connection] WhatsApp logged out.");
+
+          void clearLoggedOutAuthFiles().catch((error) => {
+            console.error(
+              "[Connection] Auth cleanup failed:",
+              getDisconnectDetails(error),
+            );
+          });
+
           return;
         }
 
-        const {
-          connection,
-          lastDisconnect,
-          qr
-        } = update;
+        connectionState = "closed";
 
-        if (connection === "connecting") {
-          connectionState = "connecting";
+        console.error(
+          `[Connection] WhatsApp disconnected. Status: ${
+            statusCode ?? "unknown"
+          }`,
+        );
 
-          console.log(
-            "[Connection] WhatsApp connecting..."
-          );
-        }
-
-        if (qr) {
-          if (!linkAttemptActive) {
-            confirmationSent = false;
-          }
-
-          linkAttemptActive = true;
-
-          latestQr = qr;
-
-          if (!isWhatsAppConnected()) {
-            connectionState = "qr";
-          }
-
-          console.log(
-            "[Connection] QR event received."
-          );
-        }
-
-        // ------------------------------------------
-        // SUCCESSFUL CONNECTION
-        // ------------------------------------------
-
-        if (connection === "open") {
-          connectionState = "open";
-
-          latestQr = null;
-
-          reconnectDelay = 2000;
-          stopped = false;
-
-          clearReconnectTimer();
-
-          console.log(
-            "[Connection] WhatsApp connected successfully."
-          );
-
-          if (
-            linkAttemptActive &&
-            !confirmationSent &&
-            sock.user?.id
-          ) {
-            const ownJid = sock.user.id;
-
-            confirmationSent = true;
-            linkAttemptActive = false;
-
-            void safeSendText(
-              sock,
-              ownJid,
-              "J.A.R.V.I.S. WhatsApp linked successfully."
-            ).catch(error => {
-              console.error(
-                "[Connection] Confirmation message failed:",
-                getDisconnectDetails(error)
-              );
-            });
-          }
-        }
-
-        // ------------------------------------------
-        // CONNECTION CLOSED
-        // ------------------------------------------
-
-        if (connection === "close") {
-          const details = getDisconnectDetails(
-            lastDisconnect?.error
-          );
-
-          const statusCode = details.statusCode;
-
-          latestQr = null;
-
-          if (currentSocket === sock) {
-            currentSocket = null;
-          }
-
-          console.error(
-            "[Connection] Disconnect details:",
-            details
-          );
-
-          if (
-            statusCode === DisconnectReason.loggedOut
-          ) {
-            connectionState = "logged_out";
-            stopped = true;
-
-            linkAttemptActive = false;
-            confirmationSent = false;
-
-            clearReconnectTimer();
-
-            socketGeneration++;
-
-            console.error(
-              "[Connection] WhatsApp logged out."
-            );
-
-            void clearLoggedOutAuthFiles().catch(error => {
-              console.error(
-                "[Connection] Auth cleanup failed:",
-                getDisconnectDetails(error)
-              );
-            });
-
-            return;
-          }
-
-          connectionState = "closed";
-
-          console.error(
-            `[Connection] WhatsApp disconnected. Status: ${statusCode ?? "unknown"}`
-          );
-
-          scheduleReconnect();
-        }
-      }
-    );
-
-    // Incoming messages are deliberately ignored. This account is used only
-    // for pairing and website-initiated media delivery.
-    sock.ev.on("messages.upsert", ({ messages }) => {
-      if (messages.length > 0) {
-        console.info(`[Messages] Ignored ${messages.length} incoming message(s); commands are disabled.`);
+        scheduleReconnect();
       }
     });
 
+    // Incoming text commands are intentionally disabled.
+    socket.ev.on("messages.upsert", ({ messages }) => {
+      if (messages.length > 0) {
+        console.info(
+          `[Messages] Ignored ${messages.length} incoming message(s); commands are disabled.`,
+        );
+      }
+    });
   } catch (error) {
     if (generation === socketGeneration) {
       connectionState = "closed";
       latestQr = null;
+      currentSocket = null;
     }
 
     console.error(
       "[Connection] Initialization failed:",
-      getDisconnectDetails(error)
+      getDisconnectDetails(error),
     );
 
-    if (
-      !stopped &&
-      generation === socketGeneration
-    ) {
+    if (!stopped && generation === socketGeneration) {
       scheduleReconnect();
     }
   } finally {
@@ -746,24 +634,22 @@ async function connect(): Promise<void> {
   }
 }
 
-// --------------------------------------------------
-// WORKER DOWNLOAD DELIVERY
-// --------------------------------------------------
-
 /**
- * Send one validated worker-delivered file through
- * the active Baileys session.
+ * Send a validated file to a WhatsApp chat or group.
+ * This is for user-authorized media delivery only.
  */
 export async function sendDownloadedDocument(
   jid: string,
   filePath: string,
   fileName: string,
   mimetype: string,
-  caption: string
+  caption: string,
 ): Promise<void> {
-  if (!currentSocket || connectionState !== "open") {
+  const socket = currentSocket;
+
+  if (!socket || connectionState !== "open") {
     throw new Error(
-      "WhatsApp is not connected; the file cannot be delivered right now."
+      "WhatsApp is not connected; the file cannot be delivered right now.",
     );
   }
 
@@ -771,45 +657,49 @@ export async function sendDownloadedDocument(
 
   if (!isValidDownloadJid(targetJid)) {
     throw new Error(
-      `Unsupported WhatsApp destination type: ${getJidType(targetJid)}`
+      `Unsupported WhatsApp destination type: ${getJidType(targetJid)}`,
     );
   }
 
   const fileInfo = await stat(filePath);
+
   if (!fileInfo.isFile() || fileInfo.size <= 0) {
     throw new Error("Invalid or empty download file.");
   }
 
   const maxBytes = 1_500 * 1024 * 1024;
+
   if (fileInfo.size > maxBytes) {
-    throw new Error("Downloaded file exceeds the configured 1.5 GB delivery limit.");
+    throw new Error(
+      "Downloaded file exceeds the configured 1.5 GB delivery limit.",
+    );
   }
 
-  const safeFileName = fileName
-    .replace(/[\\/\0\r\n]/g, "_")
-    .slice(0, 180) || "jarvis-media.bin";
+  const safeFileName =
+    fileName.replace(/[\\/\0\r\n]/g, "_").slice(0, 180) ||
+    "jarvis-media.bin";
 
-  const safeMimeType = mimetype
-    .slice(0, 120) || "application/octet-stream";
+  const safeMimeType =
+    mimetype.slice(0, 120) || "application/octet-stream";
 
   const safeCaption = caption.slice(0, 900);
 
   console.log(
-    `[Download Delivery] Sending document to destination type=${getJidType(targetJid)}, file=${fileName}`
+    `[Download Delivery] Sending document to destination type=${getJidType(
+      targetJid,
+    )}, file=${safeFileName}`,
   );
 
-  await safeSendMessage(
-    currentSocket,
-    targetJid,
-    {
-      document: { url: filePath },
-      mimetype: safeMimeType,
-      fileName: safeFileName,
-      caption: safeCaption
-    }
-  );
+  await safeSendMessage(socket, targetJid, {
+    document: { url: filePath },
+    mimetype: safeMimeType,
+    fileName: safeFileName,
+    caption: safeCaption,
+  });
 
   console.log(
-    `[Download Delivery] Document sent successfully to destination type=${getJidType(targetJid)}`
+    `[Download Delivery] Document sent successfully to destination type=${getJidType(
+      targetJid,
+    )}`,
   );
 }
