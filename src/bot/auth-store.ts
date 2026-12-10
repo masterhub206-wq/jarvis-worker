@@ -1,0 +1,385 @@
+
+import {
+  BufferJSON,
+  initAuthCreds,
+  proto,
+  type AuthenticationCreds,
+  type AuthenticationState,
+  type SignalDataSet,
+  type SignalDataTypeMap,
+  type SignalKeyStore
+} from "@whiskeysockets/baileys";
+
+import {
+  createCipheriv,
+  createDecipheriv,
+  randomBytes
+} from "node:crypto";
+
+import { env } from "../config/env";
+import { supabase } from "../database/supabase";
+
+const TABLE = "jarvis_auth_state";
+
+type EncryptedRecord = {
+  ciphertext: string;
+  iv: string;
+  auth_tag: string;
+};
+
+type AuthRecord = EncryptedRecord & {
+  session_id: string;
+  record_type: "creds" | "key";
+  key_type: string;
+  key_id: string;
+  updated_at: string;
+};
+
+type PendingKeyWrite = {
+  type: keyof SignalDataTypeMap;
+  upserts: AuthRecord[];
+  deletions: string[];
+};
+
+// Serialize all auth writes to avoid stale concurrent updates.
+let authWriteQueue: Promise<void> = Promise.resolve();
+
+function enqueueAuthWrite(
+  operation: () => Promise<void>
+): Promise<void> {
+  const next = authWriteQueue.then(operation);
+
+  authWriteQueue = next.catch(error => {
+    console.error(
+      "[AuthStore] Queued write failed:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
+  });
+
+  return next;
+}
+
+function requireSupabaseStorage(): void {
+  if (!supabase) throw new Error("Supabase is required for WhatsApp session storage.");
+  if (!env.sessionSecret) throw new Error("SESSION_SECRET is required for encrypted WhatsApp session storage.");
+}
+
+function getEncryptionKey(): Buffer {
+  const secret = env.sessionSecret;
+
+  if (!secret) {
+    throw new Error(
+      "SESSION_SECRET is required for Supabase auth storage."
+    );
+  }
+
+  let key: Buffer;
+
+  if (/^[a-f0-9]{64}$/i.test(secret)) {
+    key = Buffer.from(secret, "hex");
+  } else {
+    key = Buffer.from(secret, "base64");
+  }
+
+  if (key.length !== 32) {
+    throw new Error(
+      "SESSION_SECRET must be a 32-byte Base64 or 64-character hexadecimal key."
+    );
+  }
+
+  return key;
+}
+
+function encryptValue(value: unknown): EncryptedRecord {
+  const key = getEncryptionKey();
+  const iv = randomBytes(12);
+
+  const cipher = createCipheriv(
+    "aes-256-gcm",
+    key,
+    iv
+  );
+
+  const plaintext = JSON.stringify(
+    value,
+    BufferJSON.replacer
+  );
+
+  const encrypted = Buffer.concat([
+    cipher.update(plaintext, "utf8"),
+    cipher.final()
+  ]);
+
+  return {
+    ciphertext: encrypted.toString("base64"),
+    iv: iv.toString("base64"),
+    auth_tag: cipher.getAuthTag().toString("base64")
+  };
+}
+
+function decryptValue<T>(
+  record: EncryptedRecord
+): T {
+  const key = getEncryptionKey();
+
+  const decipher = createDecipheriv(
+    "aes-256-gcm",
+    key,
+    Buffer.from(record.iv, "base64")
+  );
+
+  decipher.setAuthTag(
+    Buffer.from(record.auth_tag, "base64")
+  );
+
+  const plaintext = Buffer.concat([
+    decipher.update(
+      Buffer.from(record.ciphertext, "base64")
+    ),
+    decipher.final()
+  ]).toString("utf8");
+
+  return JSON.parse(
+    plaintext,
+    BufferJSON.reviver
+  ) as T;
+}
+
+function requireSupabase() {
+  if (!supabase) {
+    throw new Error(
+      "Supabase is not configured."
+    );
+  }
+
+  return supabase;
+}
+
+function sessionId(): string {
+  return env.sessionId;
+}
+
+async function saveCredentialRecord(
+  creds: AuthenticationCreds
+): Promise<void> {
+  // Encrypt immediately to preserve this update's snapshot.
+  const encrypted = encryptValue(creds);
+
+  const record: AuthRecord = {
+    session_id: sessionId(),
+    record_type: "creds",
+    key_type: "",
+    key_id: "",
+    ...encrypted,
+    updated_at: new Date().toISOString()
+  };
+
+  await enqueueAuthWrite(async () => {
+    const { error } = await requireSupabase()
+      .from(TABLE)
+      .upsert(record, {
+        onConflict:
+          "session_id,record_type,key_type,key_id"
+      });
+
+    if (error) {
+      throw new Error(
+        `Could not save WhatsApp credentials: ${error.message}`
+      );
+    }
+  });
+}
+
+export async function createAuthState(): Promise<{
+  state: AuthenticationState;
+  saveCreds: () => Promise<void>;
+}> {
+  requireSupabaseStorage();
+  const db = requireSupabase();
+
+  // Load credentials.
+  const { data: credentialRecord, error } = await db
+    .from(TABLE)
+    .select("ciphertext,iv,auth_tag")
+    .eq("session_id", sessionId())
+    .eq("record_type", "creds")
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(
+      `Could not load WhatsApp credentials: ${error.message}`
+    );
+  }
+
+  const creds = credentialRecord
+    ? decryptValue<AuthenticationCreds>(credentialRecord)
+    : initAuthCreds();
+
+  const keys: SignalKeyStore = {
+    async get<T extends keyof SignalDataTypeMap>(
+      type: T,
+      ids: string[]
+    ): Promise<{
+      [id: string]: SignalDataTypeMap[T]
+    }> {
+      if (ids.length === 0) {
+        return {};
+      }
+
+      const { data, error } = await db
+        .from(TABLE)
+        .select("key_id,ciphertext,iv,auth_tag")
+        .eq("session_id", sessionId())
+        .eq("record_type", "key")
+        .eq("key_type", String(type))
+        .in("key_id", ids);
+
+      if (error) {
+        throw new Error(
+          `Could not load WhatsApp keys: ${error.message}`
+        );
+      }
+
+      const result: Record<string, unknown> = {};
+
+      for (const record of data || []) {
+        let value = decryptValue<unknown>(record);
+
+        if (
+          type === "app-state-sync-key" &&
+          value
+        ) {
+          value =
+            proto.Message.AppStateSyncKeyData.fromObject(
+              value as object
+            );
+        }
+
+        result[record.key_id] = value;
+      }
+
+      return result as {
+        [id: string]: SignalDataTypeMap[T]
+      };
+    },
+
+    async set(data: SignalDataSet): Promise<void> {
+      const pending: PendingKeyWrite[] = [];
+
+      // Prepare snapshots before entering the write queue.
+      for (
+        const type of Object.keys(data) as
+          (keyof SignalDataTypeMap)[]
+      ) {
+        const entries = data[type];
+
+        if (!entries) continue;
+
+        const upserts: AuthRecord[] = [];
+        const deletions: string[] = [];
+
+        for (const [id, value] of Object.entries(entries)) {
+          if (value === null || value === undefined) {
+            deletions.push(id);
+            continue;
+          }
+
+          upserts.push({
+            session_id: sessionId(),
+            record_type: "key",
+            key_type: String(type),
+            key_id: id,
+            ...encryptValue(value),
+            updated_at: new Date().toISOString()
+          });
+        }
+
+        pending.push({
+          type,
+          upserts,
+          deletions
+        });
+      }
+
+      if (pending.length === 0) return;
+
+      await enqueueAuthWrite(async () => {
+        for (const item of pending) {
+          if (item.deletions.length > 0) {
+            const { error } = await db
+              .from(TABLE)
+              .delete()
+              .eq("session_id", sessionId())
+              .eq("record_type", "key")
+              .eq("key_type", String(item.type))
+              .in("key_id", item.deletions);
+
+            if (error) {
+              throw new Error(
+                `Could not delete WhatsApp keys: ${error.message}`
+              );
+            }
+          }
+
+          if (item.upserts.length > 0) {
+            const { error } = await db
+              .from(TABLE)
+              .upsert(item.upserts, {
+                onConflict:
+                  "session_id,record_type,key_type,key_id"
+              });
+
+            if (error) {
+              throw new Error(
+                `Could not save WhatsApp keys: ${error.message}`
+              );
+            }
+          }
+        }
+      });
+    },
+
+    async clear(): Promise<void> {
+      await enqueueAuthWrite(async () => {
+        const { error } = await db
+          .from(TABLE)
+          .delete()
+          .eq("session_id", sessionId())
+          .eq("record_type", "key");
+
+        if (error) {
+          throw new Error(
+            `Could not clear WhatsApp keys: ${error.message}`
+          );
+        }
+      });
+    }
+  };
+
+  return {
+    state: {
+      creds,
+      keys
+    },
+
+    saveCreds: async () => {
+      await saveCredentialRecord(creds);
+    }
+  };
+}
+
+export async function clearStoredAuthState(): Promise<void> {
+  requireSupabaseStorage();
+  await enqueueAuthWrite(async () => {
+    const { error } = await requireSupabase()
+      .from(TABLE)
+      .delete()
+      .eq("session_id", sessionId());
+
+    if (error) {
+      throw new Error(
+        `Could not clear stored WhatsApp session: ${error.message}`
+      );
+    }
+  });
+}
