@@ -356,11 +356,26 @@ export const mediaProvider = {
 
   // Resolve the selected quality immediately before delivery.
   async resolveDownloadLink(
+    movieUrl: string,
     resolverUrl: string,
     qualityLabel: string
   ): Promise<Array<{ label: string; url: string }>> {
-    if (!isCineSubzResolverUrl(resolverUrl)) {
-      throw new Error("Invalid CineSubz quality link.");
+    if (!isCineSubzMovieUrl(movieUrl) || !isCineSubzResolverUrl(resolverUrl)) {
+      throw new Error("Invalid CineSubz movie or quality link.");
+    }
+
+    const requestedQuality = qualityLabel.toLowerCase().match(/\b(360|480|720|1080)p?\b/)?.[1];
+    if (!requestedQuality) {
+      throw new Error("Unsupported movie quality. Choose 360p, 480p, 720p, or 1080p.");
+    }
+
+    // Re-fetch CineSubz's current options so a stale or substituted resolver
+    // URL cannot be used for a different movie or quality.
+    const currentOptions = await this.getAuthorizedLinks(movieUrl);
+    const selectedOption = currentOptions.find(option => option.url === resolverUrl);
+    const selectedQuality = selectedOption?.label.toLowerCase().match(/\b(360|480|720|1080)p?\b/)?.[1];
+    if (!selectedOption || selectedQuality !== requestedQuality) {
+      throw new Error("The selected CineSubz resolver no longer matches this movie and quality. Search again and select the quality again.");
     }
 
     const response = await cinesubzRequest<unknown>(
