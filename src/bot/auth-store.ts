@@ -1,19 +1,16 @@
 
-import {
-  BufferJSON,
-  initAuthCreds,
-  proto,
-  type AuthenticationCreds,
-  type AuthenticationState,
-  type SignalDataSet,
-  type SignalDataTypeMap,
-  type SignalKeyStore
+import type {
+  AuthenticationCreds,
+  AuthenticationState,
+  SignalDataSet,
+  SignalDataTypeMap,
+  SignalKeyStore,
 } from "@whiskeysockets/baileys";
 
 import {
   createCipheriv,
   createDecipheriv,
-  randomBytes
+  randomBytes,
 } from "node:crypto";
 
 import { env } from "../config/env";
@@ -41,11 +38,44 @@ type PendingKeyWrite = {
   deletions: string[];
 };
 
-// Serialize all auth writes to avoid stale concurrent updates.
+type BaileysRuntime = Pick<
+  typeof import("@whiskeysockets/baileys"),
+  "BufferJSON" | "initAuthCreds" | "proto"
+>;
+
+let baileysRuntime: BaileysRuntime | null = null;
+
+// Serialize all writes to prevent concurrent stale updates.
 let authWriteQueue: Promise<void> = Promise.resolve();
 let lastAuthWriteError: Error | null = null;
+
 const pendingAuthWrites = new Set<Promise<void>>();
 
+function loadBaileysRuntime(): Promise<BaileysRuntime> {
+  if (baileysRuntime) {
+    return Promise.resolve(baileysRuntime);
+  }
+
+  return import("@whiskeysockets/baileys").then((module) => {
+    baileysRuntime = {
+      BufferJSON: module.BufferJSON,
+      initAuthCreds: module.initAuthCreds,
+      proto: module.proto,
+    };
+
+    return baileysRuntime;
+  });
+}
+
+function getBaileysRuntime(): BaileysRuntime {
+  if (!baileysRuntime) {
+    throw new Error(
+      "Baileys runtime has not been initialized. Call createAuthState() first."
+    );
+  }
+
+  return baileysRuntime;
+}
 
 function enqueueAuthWrite(
   operation: () => Promise<void>
@@ -53,13 +83,19 @@ function enqueueAuthWrite(
   const next = authWriteQueue.then(operation);
 
   pendingAuthWrites.add(next);
+
   void next.then(
-    () => pendingAuthWrites.delete(next),
-    error => {
-      lastAuthWriteError = error instanceof Error
-        ? error
-        : new Error("Unknown Supabase auth write failure.");
+    () => {
       pendingAuthWrites.delete(next);
+    },
+    (error: unknown) => {
+      lastAuthWriteError =
+        error instanceof Error
+          ? error
+          : new Error("Unknown Supabase auth write failure.");
+
+      pendingAuthWrites.delete(next);
+
       console.error(
         "[AuthStore] Queued write failed:",
         lastAuthWriteError.message
@@ -67,28 +103,45 @@ function enqueueAuthWrite(
     }
   );
 
-  // Keep the serial queue usable after a failed operation, while retaining
-  // the failure so the worker cannot report success after a lost session write.
+  // Keep the queue usable after a failed write.
   authWriteQueue = next.catch(() => undefined);
+
   return next;
 }
 
-/** Wait until every queued encrypted-session write has settled. */
+/**
+ * Wait for all queued encrypted-session writes.
+ * Throws if any write failed.
+ */
 export async function flushAuthWrites(): Promise<void> {
   while (pendingAuthWrites.size > 0) {
     await Promise.allSettled([...pendingAuthWrites]);
   }
+
   await authWriteQueue;
+
   if (lastAuthWriteError) {
     const error = lastAuthWriteError;
     lastAuthWriteError = null;
-    throw new Error(`WhatsApp session persistence failed: ${error.message}`);
+
+    throw new Error(
+      `WhatsApp session persistence failed: ${error.message}`
+    );
   }
 }
 
 function requireSupabaseStorage(): void {
-  if (!supabase) throw new Error("Supabase is required for WhatsApp session storage.");
-  if (!env.sessionSecret) throw new Error("SESSION_SECRET is required for encrypted WhatsApp session storage.");
+  if (!supabase) {
+    throw new Error(
+      "Supabase is required for WhatsApp session storage."
+    );
+  }
+
+  if (!env.sessionSecret) {
+    throw new Error(
+      "SESSION_SECRET is required for encrypted WhatsApp session storage."
+    );
+  }
 }
 
 function getEncryptionKey(): Buffer {
@@ -118,6 +171,8 @@ function getEncryptionKey(): Buffer {
 }
 
 function encryptValue(value: unknown): EncryptedRecord {
+  const { BufferJSON } = getBaileysRuntime();
+
   const key = getEncryptionKey();
   const iv = randomBytes(12);
 
@@ -134,19 +189,21 @@ function encryptValue(value: unknown): EncryptedRecord {
 
   const encrypted = Buffer.concat([
     cipher.update(plaintext, "utf8"),
-    cipher.final()
+    cipher.final(),
   ]);
 
   return {
     ciphertext: encrypted.toString("base64"),
     iv: iv.toString("base64"),
-    auth_tag: cipher.getAuthTag().toString("base64")
+    auth_tag: cipher.getAuthTag().toString("base64"),
   };
 }
 
 function decryptValue<T>(
   record: EncryptedRecord
 ): T {
+  const { BufferJSON } = getBaileysRuntime();
+
   const key = getEncryptionKey();
 
   const decipher = createDecipheriv(
@@ -163,7 +220,7 @@ function decryptValue<T>(
     decipher.update(
       Buffer.from(record.ciphertext, "base64")
     ),
-    decipher.final()
+    decipher.final(),
   ]).toString("utf8");
 
   return JSON.parse(
@@ -174,14 +231,16 @@ function decryptValue<T>(
 
 function requireSupabase() {
   if (!supabase) {
-    throw new Error(
-      "Supabase is not configured."
-    );
+    throw new Error("Supabase is not configured.");
   }
 
   return supabase;
 }
 
+/**
+ * Keep this value unchanged to access the existing
+ * encrypted WhatsApp session.
+ */
 function sessionId(): string {
   return env.sessionId;
 }
@@ -189,7 +248,7 @@ function sessionId(): string {
 async function saveCredentialRecord(
   creds: AuthenticationCreds
 ): Promise<void> {
-  // Encrypt immediately to preserve this update's snapshot.
+  // Capture an encrypted snapshot before queueing.
   const encrypted = encryptValue(creds);
 
   const record: AuthRecord = {
@@ -198,7 +257,7 @@ async function saveCredentialRecord(
     key_type: "",
     key_id: "",
     ...encrypted,
-    updated_at: new Date().toISOString()
+    updated_at: new Date().toISOString(),
   };
 
   await enqueueAuthWrite(async () => {
@@ -206,7 +265,7 @@ async function saveCredentialRecord(
       .from(TABLE)
       .upsert(record, {
         onConflict:
-          "session_id,record_type,key_type,key_id"
+          "session_id,record_type,key_type,key_id",
       });
 
     if (error) {
@@ -222,9 +281,12 @@ export async function createAuthState(): Promise<{
   saveCreds: () => Promise<void>;
 }> {
   requireSupabaseStorage();
+
+  // Baileys 7 is ESM-only. Load its runtime APIs dynamically.
+  const baileys = await loadBaileysRuntime();
+
   const db = requireSupabase();
 
-  // Load credentials.
   const { data: credentialRecord, error } = await db
     .from(TABLE)
     .select("ciphertext,iv,auth_tag")
@@ -238,16 +300,17 @@ export async function createAuthState(): Promise<{
     );
   }
 
+  // Existing encrypted credentials are preserved.
   const creds = credentialRecord
     ? decryptValue<AuthenticationCreds>(credentialRecord)
-    : initAuthCreds();
+    : baileys.initAuthCreds();
 
   const keys: SignalKeyStore = {
     async get<T extends keyof SignalDataTypeMap>(
       type: T,
       ids: string[]
     ): Promise<{
-      [id: string]: SignalDataTypeMap[T]
+      [id: string]: SignalDataTypeMap[T];
     }> {
       if (ids.length === 0) {
         return {};
@@ -272,12 +335,14 @@ export async function createAuthState(): Promise<{
       for (const record of data || []) {
         let value = decryptValue<unknown>(record);
 
+        // This conversion is retained for compatibility with
+        // Baileys' own auth-state serialization implementation.
         if (
           type === "app-state-sync-key" &&
           value
         ) {
           value =
-            proto.Message.AppStateSyncKeyData.fromObject(
+            baileys.proto.Message.AppStateSyncKeyData.fromObject(
               value as object
             );
         }
@@ -286,21 +351,23 @@ export async function createAuthState(): Promise<{
       }
 
       return result as {
-        [id: string]: SignalDataTypeMap[T]
+        [id: string]: SignalDataTypeMap[T];
       };
     },
 
     async set(data: SignalDataSet): Promise<void> {
       const pending: PendingKeyWrite[] = [];
 
-      // Prepare snapshots before entering the write queue.
+      // Capture encrypted snapshots before entering the queue.
       for (
         const type of Object.keys(data) as
           (keyof SignalDataTypeMap)[]
       ) {
         const entries = data[type];
 
-        if (!entries) continue;
+        if (!entries) {
+          continue;
+        }
 
         const upserts: AuthRecord[] = [];
         const deletions: string[] = [];
@@ -317,18 +384,20 @@ export async function createAuthState(): Promise<{
             key_type: String(type),
             key_id: id,
             ...encryptValue(value),
-            updated_at: new Date().toISOString()
+            updated_at: new Date().toISOString(),
           });
         }
 
         pending.push({
           type,
           upserts,
-          deletions
+          deletions,
         });
       }
 
-      if (pending.length === 0) return;
+      if (pending.length === 0) {
+        return;
+      }
 
       await enqueueAuthWrite(async () => {
         for (const item of pending) {
@@ -353,7 +422,7 @@ export async function createAuthState(): Promise<{
               .from(TABLE)
               .upsert(item.upserts, {
                 onConflict:
-                  "session_id,record_type,key_type,key_id"
+                  "session_id,record_type,key_type,key_id",
               });
 
             if (error) {
@@ -380,23 +449,29 @@ export async function createAuthState(): Promise<{
           );
         }
       });
-    }
+    },
   };
 
   return {
     state: {
       creds,
-      keys
+      keys,
     },
 
     saveCreds: async () => {
       await saveCredentialRecord(creds);
-    }
+    },
   };
 }
 
+/**
+ * This removes the entire stored session.
+ * It should only be called after a confirmed logout
+ * or an explicitly authorized fresh pairing reset.
+ */
 export async function clearStoredAuthState(): Promise<void> {
   requireSupabaseStorage();
+
   await enqueueAuthWrite(async () => {
     const { error } = await requireSupabase()
       .from(TABLE)
