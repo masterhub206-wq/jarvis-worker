@@ -1,11 +1,5 @@
 
-import makeWASocket, {
-  Browsers,
-  DisconnectReason,
-  makeCacheableSignalKeyStore,
-  fetchLatestWaWebVersion,
-  type WASocket,
-} from "@whiskeysockets/baileys";
+import type { WASocket } from "@whiskeysockets/baileys";
 
 import pino from "pino";
 import { stat } from "node:fs/promises";
@@ -17,6 +11,35 @@ import {
   clearStoredAuthState,
   flushAuthWrites,
 } from "./auth-store";
+
+type BaileysRuntime = Pick<
+  typeof import("@whiskeysockets/baileys"),
+  | "default"
+  | "Browsers"
+  | "DisconnectReason"
+  | "makeCacheableSignalKeyStore"
+  | "fetchLatestWaWebVersion"
+>;
+
+let baileysRuntime: BaileysRuntime | null = null;
+
+function loadBaileysRuntime(): Promise<BaileysRuntime> {
+  if (baileysRuntime) {
+    return Promise.resolve(baileysRuntime);
+  }
+
+  return import("@whiskeysockets/baileys").then((module) => {
+    baileysRuntime = {
+      default: module.default,
+      Browsers: module.Browsers,
+      DisconnectReason: module.DisconnectReason,
+      makeCacheableSignalKeyStore: module.makeCacheableSignalKeyStore,
+      fetchLatestWaWebVersion: module.fetchLatestWaWebVersion,
+    };
+
+    return baileysRuntime;
+  });
+}
 
 type ConnectionState =
   | "idle"
@@ -95,7 +118,6 @@ function isValidDownloadJid(jid: string): boolean {
 
 /**
  * Chat-sync hooks are active only during the dedicated sync workflow.
- * The sink receives Baileys chat/history/contact event payloads.
  */
 export function setChatSyncSink(sink: ChatSyncSink | null): void {
   chatSyncSink = sink;
@@ -199,7 +221,6 @@ export async function startWhatsApp(): Promise<void> {
   await connect();
 }
 
-/** Stop this ephemeral Actions socket without scheduling a reconnect. */
 export async function stopWhatsApp(): Promise<void> {
   stopped = true;
   clearReconnectTimer();
@@ -222,7 +243,6 @@ export async function stopWhatsApp(): Promise<void> {
     }
   }
 
-  // Allow final Baileys events to enqueue their auth writes.
   await delay(150);
 
   while (pendingCredentialWrites.size > 0) {
@@ -274,9 +294,7 @@ export async function requestWhatsAppPairingCode(
   const cleanNumber = phoneNumber.replace(/\D/g, "");
 
   if (!/^\d{8,15}$/.test(cleanNumber)) {
-    throw new Error(
-      "Enter a valid phone number with country code.",
-    );
+    throw new Error("Enter a valid phone number with country code.");
   }
 
   if (pairingRequestInProgress) {
@@ -319,9 +337,7 @@ export async function requestWhatsAppPairingCode(
       getConnectionState() === "closed" ||
       getConnectionState() === "logged_out"
     ) {
-      throw new Error(
-        "WhatsApp connection changed before pairing.",
-      );
+      throw new Error("WhatsApp connection changed before pairing.");
     }
 
     if (isWhatsAppConnected()) {
@@ -404,12 +420,18 @@ async function connect(): Promise<void> {
   const generation = ++socketGeneration;
 
   try {
+    // Baileys 7 is ESM-only. Load runtime APIs dynamically.
+    const baileys = await loadBaileysRuntime();
+
+    const makeWASocket = baileys.default;
+    const { Browsers, DisconnectReason, makeCacheableSignalKeyStore, fetchLatestWaWebVersion } =
+      baileys;
+
     const { state, saveCreds } = await createAuthState();
 
     console.log("[Connection] Auth state loaded.");
     console.log("[Connection] Fetching WhatsApp Web version...");
 
-    // Baileys 7 uses the standard RequestInit signal option.
     const versionResult = await fetchLatestWaWebVersion({
       signal: AbortSignal.timeout(15_000),
     });
@@ -451,7 +473,6 @@ async function connect(): Promise<void> {
     connectionState = "connecting";
     latestQr = null;
 
-    // Persist credential updates through the encrypted auth store.
     socket.ev.on("creds.update", () => {
       const write = saveCreds();
 
@@ -469,10 +490,7 @@ async function connect(): Promise<void> {
         });
     });
 
-    // ----------------------------------------------
-    // WHATSAPP CHAT DIRECTORY EVENTS
-    // ----------------------------------------------
-
+    // Chat directory events
     socket.ev.on("messaging-history.set", ({ chats, contacts }) => {
       emitChatSyncRecords([
         ...(chats || []),
@@ -496,10 +514,7 @@ async function connect(): Promise<void> {
       emitChatSyncRecords(contacts);
     });
 
-    // ----------------------------------------------
-    // CONNECTION EVENTS
-    // ----------------------------------------------
-
+    // Connection events
     socket.ev.on("connection.update", (update) => {
       if (
         currentSocket !== socket ||
@@ -616,8 +631,8 @@ async function connect(): Promise<void> {
       }
     });
 
-    // Incoming text commands are intentionally disabled.
-    // Only log metadata; never store incoming message bodies.
+    // Incoming text commands are disabled.
+    // Message bodies are not stored or forwarded to the directory.
     socket.ev.on("messages.upsert", ({ messages }) => {
       if (messages.length > 0) {
         console.info(
