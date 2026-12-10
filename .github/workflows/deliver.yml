@@ -28,8 +28,9 @@ jobs:
       - name: Build worker
         run: npm run build
       - name: Deliver movie to WhatsApp
-        run: node dist/worker/deliver.js "${{ inputs.job_id }}"
+        run: node dist/worker/deliver.js "$JOB_ID"
         env:
+          JOB_ID: ${{ inputs.job_id }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
