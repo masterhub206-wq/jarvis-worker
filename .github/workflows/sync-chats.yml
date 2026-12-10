@@ -1,0 +1,36 @@
+name: JARVIS WhatsApp Chat Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      sync_id:
+        description: Supabase chat sync request UUID
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - name: Sync WhatsApp chats
+        run: node dist/worker/sync-chats.js "$SYNC_ID"
+        env:
+          SYNC_ID: ${{ inputs.sync_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          SESSION_ID: ${{ secrets.SESSION_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
