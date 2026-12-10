@@ -1,3 +1,4 @@
+
 import makeWASocket, {
   Browsers,
   DisconnectReason,
@@ -88,8 +89,7 @@ function isValidDownloadJid(jid: string): boolean {
 
   return (
     /^\d{8,16}@s\.whatsapp\.net$/.test(clean) ||
-    /^\d{5,25}-\d{5,25}@g\.us$/.test(clean) ||
-    /^\d{5,25}@lid$/.test(clean)
+    /^\d{5,25}-\d{5,25}@g\.us$/.test(clean)
   );
 }
 
@@ -105,6 +105,7 @@ export function getChatSyncSocket(): WASocket | null {
   if (!currentSocket || connectionState !== "open") {
     return null;
   }
+
   return currentSocket;
 }
 
@@ -147,6 +148,7 @@ async function clearLoggedOutAuthFiles(): Promise<void> {
 
   authCleanupPromise = (async () => {
     await clearStoredAuthState();
+
     console.log(
       "[Connection] Logged-out encrypted Supabase auth data cleared.",
     );
@@ -193,6 +195,7 @@ export async function startWhatsApp(): Promise<void> {
 
   stopped = false;
   clearReconnectTimer();
+
   await connect();
 }
 
@@ -203,6 +206,7 @@ export async function stopWhatsApp(): Promise<void> {
   socketGeneration++;
 
   const socket = currentSocket;
+
   currentSocket = null;
   latestQr = null;
   connectionState = "closed";
@@ -327,9 +331,11 @@ export async function requestWhatsAppPairingCode(
     console.log("[Connection] Requesting pairing code.");
 
     const code = await socket.requestPairingCode(cleanNumber);
+
     latestQr = null;
 
     console.log("[Connection] Pairing code generated.");
+
     return code;
   } catch (error) {
     if (!isWhatsAppConnected()) {
@@ -381,6 +387,7 @@ function scheduleReconnect(): void {
         "[Connection] Reconnect failed:",
         getDisconnectDetails(error),
       );
+
       scheduleReconnect();
     }
   }, waitTime);
@@ -402,8 +409,9 @@ async function connect(): Promise<void> {
     console.log("[Connection] Auth state loaded.");
     console.log("[Connection] Fetching WhatsApp Web version...");
 
+    // Baileys 7 uses the standard RequestInit signal option.
     const versionResult = await fetchLatestWaWebVersion({
-      timeout: 15_000,
+      signal: AbortSignal.timeout(15_000),
     });
 
     if (!versionResult.isLatest) {
@@ -446,6 +454,7 @@ async function connect(): Promise<void> {
     // Persist credential updates through the encrypted auth store.
     socket.ev.on("creds.update", () => {
       const write = saveCreds();
+
       pendingCredentialWrites.add(write);
 
       void write
@@ -526,6 +535,7 @@ async function connect(): Promise<void> {
         latestQr = null;
         reconnectDelay = 2_000;
         stopped = false;
+
         clearReconnectTimer();
 
         console.log(
@@ -607,6 +617,7 @@ async function connect(): Promise<void> {
     });
 
     // Incoming text commands are intentionally disabled.
+    // Only log metadata; never store incoming message bodies.
     socket.ev.on("messages.upsert", ({ messages }) => {
       if (messages.length > 0) {
         console.info(
