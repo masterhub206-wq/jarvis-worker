@@ -17,7 +17,8 @@ import {
 
 import {
   createAuthState,
-  clearStoredAuthState
+  clearStoredAuthState,
+  flushAuthWrites
 } from "./auth-store";
 
 // --------------------------------------------------
@@ -48,6 +49,7 @@ let socketGeneration = 0;
 let authCleanupPromise: Promise<void> | null = null;
 let linkAttemptActive = false;
 let confirmationSent = false;
+const pendingCredentialWrites = new Set<Promise<void>>();
 
 const PAIRING_READY_TIMEOUT = 60000;
 const PAIRING_SETTLE_DELAY = 3000;
@@ -235,6 +237,7 @@ export async function stopWhatsApp(): Promise<void> {
   currentSocket = null;
   latestQr = null;
   connectionState = "closed";
+
   if (socket) {
     try {
       socket.end(new Error("J.A.R.V.I.S. worker run finished."));
@@ -242,6 +245,14 @@ export async function stopWhatsApp(): Promise<void> {
       console.warn("[Connection] Socket shutdown warning:", getDisconnectDetails(error));
     }
   }
+
+  // Let final Baileys events enqueue their credential/key updates, then wait
+  // for both event-triggered credential saves and the shared Supabase queue.
+  await delay(150);
+  while (pendingCredentialWrites.size > 0) {
+    await Promise.allSettled([...pendingCredentialWrites]);
+  }
+  await flushAuthWrites();
 }
 
 // --------------------------------------------------
@@ -545,11 +556,15 @@ async function connect(): Promise<void> {
     sock.ev.on(
       "creds.update",
       () => {
-        void saveCreds().catch(error => {
+        const write = saveCreds();
+        pendingCredentialWrites.add(write);
+        void write.catch(error => {
           console.error(
             "[Connection] Credential persistence failed:",
             getDisconnectDetails(error)
           );
+        }).finally(() => {
+          pendingCredentialWrites.delete(write);
         });
       }
     );

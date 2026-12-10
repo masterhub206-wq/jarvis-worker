@@ -43,20 +43,47 @@ type PendingKeyWrite = {
 
 // Serialize all auth writes to avoid stale concurrent updates.
 let authWriteQueue: Promise<void> = Promise.resolve();
+let lastAuthWriteError: Error | null = null;
+const pendingAuthWrites = new Set<Promise<void>>();
+
 
 function enqueueAuthWrite(
   operation: () => Promise<void>
 ): Promise<void> {
   const next = authWriteQueue.then(operation);
 
-  authWriteQueue = next.catch(error => {
-    console.error(
-      "[AuthStore] Queued write failed:",
-      error instanceof Error ? error.message : "Unknown error"
-    );
-  });
+  pendingAuthWrites.add(next);
+  void next.then(
+    () => pendingAuthWrites.delete(next),
+    error => {
+      lastAuthWriteError = error instanceof Error
+        ? error
+        : new Error("Unknown Supabase auth write failure.");
+      pendingAuthWrites.delete(next);
+      console.error(
+        "[AuthStore] Queued write failed:",
+        lastAuthWriteError.message
+      );
+    }
+  );
 
+  // Keep the serial queue usable after a failed operation, while retaining
+  // the failure so the worker cannot report success after a lost session write.
+  authWriteQueue = next.catch(() => undefined);
   return next;
+}
+
+/** Wait until every queued encrypted-session write has settled. */
+export async function flushAuthWrites(): Promise<void> {
+  while (pendingAuthWrites.size > 0) {
+    await Promise.allSettled([...pendingAuthWrites]);
+  }
+  await authWriteQueue;
+  if (lastAuthWriteError) {
+    const error = lastAuthWriteError;
+    lastAuthWriteError = null;
+    throw new Error(`WhatsApp session persistence failed: ${error.message}`);
+  }
 }
 
 function requireSupabaseStorage(): void {
