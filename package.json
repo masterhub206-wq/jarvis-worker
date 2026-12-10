@@ -1,3 +1,4 @@
+
 {
   "name": "jarvis-worker",
   "version": "1.0.0",
@@ -9,6 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "deliver": "node dist/worker/deliver.js",
     "pair": "node dist/worker/pair.js",
+    "sync-chats": "node dist/worker/sync-chats.js",
     "verify": "npm run typecheck && npm run build"
   },
   "engines": {
@@ -16,7 +18,7 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.49.1",
-    "@whiskeysockets/baileys": "^6.7.18",
+    "@whiskeysockets/baileys": "7.2.0",
     "pino": "^9.6.0"
   },
   "devDependencies": {
