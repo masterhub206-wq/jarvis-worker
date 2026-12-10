@@ -86,7 +86,7 @@ async function runPairing() {
         return;
       }
       const qr = getLatestQr();
-      if (!phoneNumber && !pairing.phone_number && qr && qr !== lastQr) {
+      if (!phoneNumber && qr && qr !== lastQr) {
         lastQr = qr;
         await db.from("jarvis_pairing_state").update({ status: "qr", qr_data: qr, updated_at: new Date().toISOString() }).eq("id", 1).eq("pairing_id", pairingId);
       }
