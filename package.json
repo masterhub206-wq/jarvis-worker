@@ -1,0 +1,26 @@
+{
+  "name": "jarvis-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ephemeral GitHub Actions worker for J.A.R.V.I.S. WhatsApp delivery and pairing",
+  "main": "dist/worker/deliver.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "deliver": "node dist/worker/deliver.js",
+    "pair": "node dist/worker/pair.js",
+    "verify": "npm run typecheck && npm run build"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.49.1",
+    "@whiskeysockets/baileys": "^6.7.18",
+    "pino": "^9.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3"
+  }
+}
