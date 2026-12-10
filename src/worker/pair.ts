@@ -31,12 +31,9 @@ function decryptPhoneNumber(record: {
     !record.phone_ciphertext ||
     !record.phone_iv ||
     !record.phone_auth_tag
-  ) {
-    return "";
-  }
+  ) return "";
 
   const secret = env.sessionSecret;
-
   const key = /^[a-f0-9]{64}$/i.test(secret)
     ? Buffer.from(secret, "hex")
     : Buffer.from(secret, "base64");
@@ -154,9 +151,7 @@ async function dispatchNext(
         },
         body: JSON.stringify({
           ref: branch,
-          inputs: {
-            job_id: jobId
-          }
+          inputs: { job_id: jobId }
         }),
         signal: AbortSignal.timeout(15_000)
       }
@@ -175,9 +170,7 @@ async function dispatchNext(
   } catch (error) {
     failure =
       `Could not contact GitHub for queued job ${jobId}: ` +
-      (error instanceof Error
-        ? error.message
-        : "network error");
+      (error instanceof Error ? error.message : "network error");
   }
 
   const { data, error } = await requireSupabase().rpc(
@@ -197,24 +190,17 @@ async function dispatchNext(
 
   const next = typeof data === "string" ? data : null;
 
-  if (next) {
-    await dispatchNext(next);
-  }
+  if (next) await dispatchNext(next);
 }
 
 async function runPairing(): Promise<void> {
   if (!/^[0-9a-f-]{36}$/i.test(pairingId)) {
-    throw new Error(
-      "A valid pairing_id is required."
-    );
+    throw new Error("A valid pairing_id is required.");
   }
 
   const db = requireSupabase();
 
-  const {
-    data: pairing,
-    error: readError
-  } = await db
+  const { data: pairing, error: readError } = await db
     .from("jarvis_pairing_state")
     .select(
       "pairing_id,status,phone_ciphertext,phone_iv,phone_auth_tag"
@@ -245,14 +231,9 @@ async function runPairing(): Promise<void> {
     const leaseDeadline = Date.now() + LEASE_WAIT_MS;
 
     while (Date.now() < leaseDeadline) {
-      const {
-        data,
-        error
-      } = await db.rpc(
+      const { data, error } = await db.rpc(
         "jarvis_claim_pairing",
-        {
-          p_pairing_id: pairingId
-        }
+        { p_pairing_id: pairingId }
       );
 
       if (error) {
@@ -298,7 +279,6 @@ async function runPairing(): Promise<void> {
     }
 
     const pairingDeadline = Date.now() + MAX_WAIT_MS;
-
     let lastQr = "";
     let lastHeartbeat = 0;
 
@@ -331,7 +311,6 @@ async function runPairing(): Promise<void> {
         console.info(
           "[Pairing] WhatsApp connection confirmed."
         );
-
         break;
       }
 
@@ -339,7 +318,6 @@ async function runPairing(): Promise<void> {
 
       if (!phoneNumber && qr && qr !== lastQr) {
         lastQr = qr;
-
         await updatePairing(pairingId, {
           status: "qr",
           qr_data: qr
@@ -365,6 +343,8 @@ async function runPairing(): Promise<void> {
       error instanceof Error
         ? error.message
         : "WhatsApp pairing failed.";
+
+    pairingSucceeded = false;
 
     try {
       await updatePairing(pairingId, {
@@ -400,6 +380,7 @@ async function runPairing(): Promise<void> {
               "WhatsApp session could not be fully saved."
             );
 
+      pairingSucceeded = false;
       failure = stopFailure.message;
 
       try {
@@ -419,13 +400,11 @@ async function runPairing(): Promise<void> {
 
     if (lease && !stopFailure) {
       try {
-        const {
-          data,
-          error
-        } = await db.rpc(
+        const { data, error } = await db.rpc(
           "jarvis_release_pairing_and_claim_next",
           {
-            p_pairing_id: pairingId
+            p_pairing_id: pairingId,
+            p_claim_next: pairingSucceeded
           }
         );
 
@@ -439,7 +418,7 @@ async function runPairing(): Promise<void> {
           typeof data === "string" ? data : null;
 
         console.info(
-          "[Pairing] Session lease released."
+          `[Pairing] Session lease released. Pairing success: ${pairingSucceeded}`
         );
       } catch (error) {
         releaseFailure =
@@ -459,13 +438,8 @@ async function runPairing(): Promise<void> {
       );
     }
 
-    if (stopFailure) {
-      throw stopFailure;
-    }
-
-    if (releaseFailure) {
-      throw releaseFailure;
-    }
+    if (stopFailure) throw stopFailure;
+    if (releaseFailure) throw releaseFailure;
   }
 }
 
