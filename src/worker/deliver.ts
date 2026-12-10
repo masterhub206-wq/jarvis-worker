@@ -148,7 +148,7 @@ export async function runDelivery(jobId: string): Promise<void> {
   let tempDirectory = "";
   try {
     await updateJob(jobId, { status: "running", runner_id: RUNNER_ID, progress: 3, progress_message: "Preparing authorized download" });
-    const resolved = await mediaProvider.resolveDownloadLink(typedJob.resolver_url, typedJob.quality);
+    const resolved = await mediaProvider.resolveDownloadLink(typedJob.movie_url, typedJob.resolver_url, typedJob.quality);
     const direct = resolved[0]?.url;
     if (!direct) throw new Error("CineSubz did not provide a direct file for the selected quality.");
 
@@ -176,8 +176,23 @@ export async function runDelivery(jobId: string): Promise<void> {
     await updateJob(jobId, { error_message: failure, progress_message: "Delivery failed" }).catch(() => undefined);
     throw error;
   } finally {
-    await stopWhatsApp().catch(() => undefined);
-    if (tempDirectory) await rm(tempDirectory, { recursive: true, force: true }).catch((error) => console.error("[Worker] Temp cleanup failed:", error));
+    try {
+      await stopWhatsApp();
+    } catch (error) {
+      terminalStatus = "failed";
+      failure = error instanceof Error
+        ? error.message
+        : "WhatsApp session could not be fully saved.";
+      await updateJob(jobId, {
+        error_message: failure,
+        progress_message: "Delivery stopped because session persistence could not be confirmed"
+      }).catch(() => undefined);
+    }
+
+    if (tempDirectory) {
+      await rm(tempDirectory, { recursive: true, force: true }).catch((error) => console.error("[Worker] Temp cleanup failed:", error));
+    }
+
     const { data, error } = await db.rpc("jarvis_release_and_claim_next", { p_job_id: jobId, p_status: terminalStatus, p_error: failure });
     if (error) console.error("[Worker] Could not release queue lease:", error.message);
     else nextJobId = typeof data === "string" ? data : null;

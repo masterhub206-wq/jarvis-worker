@@ -99,13 +99,28 @@ async function runPairing() {
     await db.from("jarvis_pairing_state").update({ status: "failed", error_message: failure, qr_data: null, pairing_code: null, phone_number: null, phone_ciphertext: null, phone_iv: null, phone_auth_tag: null, updated_at: new Date().toISOString() }).eq("id", 1).eq("pairing_id", pairingId);
     throw error;
   } finally {
-    await stopWhatsApp().catch(() => undefined);
+    let stopFailure: Error | null = null;
+    try {
+      await stopWhatsApp();
+    } catch (error) {
+      stopFailure = error instanceof Error ? error : new Error("WhatsApp session could not be fully saved.");
+      failure = stopFailure.message;
+      await db.from("jarvis_pairing_state").update({
+        status: "failed",
+        error_message: failure,
+        qr_data: null,
+        pairing_code: null,
+        updated_at: new Date().toISOString()
+      }).eq("id", 1).eq("pairing_id", pairingId);
+    }
+
     if (lease) {
       const { data, error } = await db.rpc("jarvis_release_pairing_and_claim_next", { p_pairing_id: pairingId });
       if (error) console.error("[Pairing] Could not release session lease:", error.message);
       else nextJobId = typeof data === "string" ? data : null;
       if (nextJobId) await dispatchNext(nextJobId);
     }
+    if (stopFailure) throw stopFailure;
   }
 }
 
